@@ -1,0 +1,915 @@
+desc:SyncClips (beta 0.1) - tempo-synced MIDI clip launcher and phrase player
+// version: 0.1 beta (2026-12-02) - companion to SyncSampler
+//
+// QUICK START
+//   Put SyncClips before a synth in the FX chain (it outputs MIDI only).
+//   Drop .mid files onto the clip slots. Several files fill consecutive slots.
+//   Click a slot to start/stop it (and select it). Right-click a slot to clear it.
+//
+// MODES
+//   Launch    - each key from "First note" up launches one slot (or round-robin / random).
+//   Transpose - the selected clip plays, transposed by (key - Root). Hold several keys for chords.
+//
+// SYNC
+//   Clips play in beats at the host tempo. Free = start from the top; Locked = start where the
+//   clip would be if it had been looping since the project start. Quantize delays launches
+//   (and Toggle stops) to the next grid point while the transport runs.
+//
+// ACTIVATION
+//   Trigger (plays once, note-off ignored) / Gate (plays while held) / Toggle (press again to stop).
+//   Exclusive: a newly launched clip stops the others. Choke groups work across SyncClips instances.
+//
+// NOTES
+//   Transpose, velocity scale, blend clip velocity with key velocity, gate length, swing, output channel.
+
+options:gmem=SyncClips
+
+in_pin:none
+out_pin:none
+
+slider1:0<0,1,1{Launch,Transpose}>-Mode
+slider2:2<0,2,1{Trigger,Gate,Toggle}>-Trigger mode
+slider3:0<0,2,1{Note,Round-robin,Random}>-Select
+slider4:1<0,1,1{Off,On}>-Exclusive
+slider5:5<0,5,1{Off,1/16,1/8,1/4,1/2,1 bar}>-Quantize
+slider6:0<0,16,1>-Choke group
+slider7:0<0,1,1{Free,Locked}>-Transport
+slider8:1<0,1,1{Off,On}>-Loop
+slider9:2<0,4,1{1/4x,1/2x,1x,2x,4x}>-Speed
+slider10:0<0,64,1>-Length (bars / 0 = auto)
+slider11:36<0,127,1>-First note
+slider12:60<0,127,1>-Root note
+slider13:1<1,16,1>-Selected clip
+slider14:0<-48,48,1>-Transpose (st)
+slider15:100<0,200,1>-Velocity (%)
+slider16:0<0,100,1>-Key velocity blend (%)
+slider17:0<0,100,1>-Swing (%)
+slider18:1<0,1,1{1/8,1/16}>-Swing grid
+slider19:100<5,200,1>-Gate (%)
+slider20:0<0,16,1>-Output channel (0 = clip)
+
+@init
+ext_noinit = 1;
+
+// ---------- memory layout ----------
+NC = 16; NMAX = 4096; NF = 5;      // clips, notes per clip, fields: start, dur, pitch, vel, chan (beats)
+CN = 1000; CL = 1020;              // note count, length (beats) per clip
+INST = 2000; NI = 16; IS = 16;     // playing instances
+Q = 3000; QMAX = 1024; QF = 5;     // scheduled MIDI: abs sample time, status, d1, d2, instance id
+OPEN = 9000;                       // note-on lookup while parsing (16 ch x 128)
+QT = 11100; SPD = 11110;
+SLOTR = 11200;                     // slot rectangles for the GUI
+TMP = 11300;
+NOTES = 100000;                    // 16 x 4096 x 5
+
+I_ON = 0; I_CLIP = 1; I_NOTE = 2; I_POS = 3; I_NI = 4; I_SEMIS = 5; I_VEL = 6; I_ID = 7;
+I_START = 8; I_STOPAT = 9; I_LOOP = 10; I_EXCL = 11; I_LOCK = 12; I_GUI = 13; I_SO = 14;
+
+QT[0] = 0; QT[1] = 0.25; QT[2] = 0.5; QT[3] = 1; QT[4] = 2;
+SPD[0] = 0.25; SPD[1] = 0.5; SPD[2] = 1; SPD[3] = 2; SPD[4] = 4;
+
+!inited ? (
+  inited = 1;
+  gmem[0] += 1; myid = gmem[0];
+  last_cg = -1; nextid = 1; qn = 0;
+);
+
+// ---------- helpers ----------
+function wrapf(x, m) ( m > 0 ? x - floor(x / m) * m : 0; );
+function bar_beats() ( max(1, ts_num) * 4 / max(1, ts_denom); );
+function quant_beats() ( slider5 >= 5 ? bar_beats() : QT[max(0, slider5)]; );
+function clip_len(c) ( slider10 > 0 ? slider10 * bar_beats() : max(0.25, CL[c]); );
+
+// samples from block offset ofs to the next quantize point
+function qdelay(ofs) local(q, bn, tgt)
+(
+  q = quant_beats();
+  (q > 0 && (play_state & 1) && tempo > 0) ? (
+    bn = beat_position + ofs * tempo / (60 * srate);
+    tgt = ceil(bn / q - 0.0001) * q;
+    max(0, floor((tgt - bn) * 60 / tempo * srate + 0.5));
+  ) : 0;
+);
+
+// first note index at or after pos (notes sorted by start)
+function find_ni(c, pos) local(base, lo, hi, mid)
+(
+  base = NOTES + c * NMAX * NF;
+  lo = 0; hi = CN[c];
+  while (lo < hi) (
+    mid = floor((lo + hi) / 2);
+    base[mid * NF] < pos ? (lo = mid + 1) : (hi = mid);
+  );
+  lo;
+);
+
+// ---------- .mid parsing ----------
+// The file is read with file_string: its first 4 bytes ("MThd") act as a length prefix,
+// so #raw holds the file from byte 4 onward, byte for byte.
+function B(i) local(c) ( c = str_getchar(#raw, i); c < 0 ? c + 256 : c; );
+function be16(i) ( B(i) * 256 + B(i + 1); );
+function be32(i) ( ((B(i) * 256 + B(i + 1)) * 256 + B(i + 2)) * 256 + B(i + 3); );
+function rd_var() local(v, c, k)
+(
+  v = 0; k = 0; c = 128;
+  while ((c & 128) && k < 4) ( c = B(rq); rq += 1; v = v * 128 + (c & 127); k += 1; );
+  v;
+);
+
+function sort_clip(base, n) local(gap, i, j)
+(
+  gap = floor(n / 2);
+  while (gap > 0) (
+    i = gap;
+    while (i < n) (
+      memcpy(TMP, base + i * NF, NF);
+      j = i;
+      while (j >= gap && base[(j - gap) * NF] > TMP[0]) (
+        memcpy(base + j * NF, base + (j - gap) * NF, NF);
+        j -= gap;
+      );
+      memcpy(base + j * NF, TMP, NF);
+      i += 1;
+    );
+    gap = floor(gap / 2);
+  );
+);
+
+// clip name = file name without folder or extension
+function set_clip_name(slot) local(i, n, c, last, dot)
+(
+  n = strlen(#lpath); last = -1; dot = n; i = 0;
+  loop(n,
+    c = str_getchar(#lpath, i);
+    (c == 47 || c == 92) ? (last = i);
+    c == 46 ? (dot = i);
+    i += 1;
+  );
+  dot <= last ? (dot = n);
+  strcpy_substr(200 + slot, #lpath, last + 1, dot - last - 1);
+);
+
+function load_mid(slot) local(h, hl, ntrk, dv, p, t, tl, qend, tick, st, rs, b, d1, d2, base, n, ty, ln, o, k, i, tn0, lastb, endb, ok)
+(
+  ok = 0;
+  CN[slot] = 0;
+  h = file_open(#lpath);
+  h >= 0 ? (
+    file_string(h, #raw);
+    file_close(h);
+    rawlen = strlen(#raw);
+    (rawlen >= 10 && be32(0) >= 6) ? (
+      hl = be32(0); ntrk = be16(6); dv = be16(8);
+      (dv > 0 && dv < 32768) ? (
+        base = NOTES + slot * NMAX * NF;
+        n = 0; lastb = 0;
+        p = 4 + hl; t = 0;
+        while (t < ntrk && p + 8 <= rawlen) (
+          (B(p) == 77 && B(p + 1) == 84 && B(p + 2) == 114 && B(p + 3) == 107) ? (
+            tl = be32(p + 4); rq = p + 8; qend = min(rawlen, rq + tl);
+            tick = 0; rs = 0; tn0 = n;
+            memset(OPEN, 0, 2048);
+            while (rq < qend) (
+              tick += rd_var();
+              b = B(rq);
+              b >= 128 ? ( st = b; rq += 1; st < 240 ? (rs = st); ) : ( st = rs; );
+              st >= 240 ? (
+                st == 255 ? ( rq += 1; ln = rd_var(); rq += ln; ) : ( ln = rd_var(); rq += ln; );
+              ) : (
+                st >= 128 ? (
+                  ty = st & 240;
+                  d1 = B(rq); rq += 1;
+                  (ty != 192 && ty != 208) ? ( d2 = B(rq); rq += 1; ) : ( d2 = 0; );
+                  (ty == 144 && d2 > 0) ? (
+                    o = OPEN[(st & 15) * 128 + d1];
+                    o > 0 ? ( k = base + (o - 1) * NF; k[1] = max(0.001, tick / dv - k[0]); );
+                    n < NMAX ? (
+                      k = base + n * NF;
+                      k[0] = tick / dv; k[1] = -1; k[2] = d1; k[3] = d2; k[4] = st & 15;
+                      n += 1;
+                      OPEN[(st & 15) * 128 + d1] = n;
+                    );
+                  ) : (
+                    (ty == 128 || ty == 144) ? (
+                      o = OPEN[(st & 15) * 128 + d1];
+                      o > 0 ? (
+                        k = base + (o - 1) * NF; k[1] = max(0.001, tick / dv - k[0]);
+                        OPEN[(st & 15) * 128 + d1] = 0;
+                      );
+                    );
+                  );
+                ) : (
+                  rq = qend;   // data byte with no running status: corrupt track, stop here
+                );
+              );
+            );
+            lastb = max(lastb, tick / dv);
+            // notes still open at the end of the track end there
+            i = tn0;
+            loop(n - tn0,
+              k = base + i * NF;
+              k[1] < 0 ? (k[1] = max(0.001, tick / dv - k[0]));
+              i += 1;
+            );
+          );
+          p += 8 + be32(p + 4);
+          t += 1;
+        );
+        sort_clip(base, n);
+        endb = lastb; i = 0;
+        loop(n, k = base + i * NF; endb = max(endb, k[0] + k[1]); i += 1; );
+        CL[slot] = max(1, ceil(endb / bar_beats() - 0.001)) * bar_beats();
+        set_clip_name(slot);
+        CN[slot] = n;
+        ok = n > 0;
+      );
+    );
+  );
+  ok;
+);
+
+// ---------- MIDI output queue ----------
+function q_push(t, s, d1, d2, id) local(k)
+(
+  qn < QMAX ? (
+    k = Q + qn * QF;
+    k[0] = t; k[1] = s; k[2] = d1; k[3] = d2; k[4] = id;
+    qn += 1;
+  );
+);
+
+// send everything due before t1, in time order (note-offs before note-ons at the same time)
+function q_flush(t0, t1) local(i, j, k, best, bk, key, more)
+(
+  more = 1;
+  while (more) (
+    best = -1; bk = 0; i = 0;
+    loop(qn,
+      k = Q + i * QF;
+      (k[0] >= 0 && k[0] < t1) ? (
+        key = k[0] * 2 + ((k[1] & 240) == 144 ? 1 : 0);
+        (best < 0 || key < bk) ? ( best = k; bk = key; );
+      );
+      i += 1;
+    );
+    best >= 0 ? (
+      midisend(max(0, min(samplesblock - 1, floor(best[0] - t0))), best[1], best[2], best[3]);
+      best[0] = -1;
+    ) : (
+      more = 0;
+    );
+  );
+  i = 0; j = 0;
+  loop(qn,
+    k = Q + i * QF;
+    k[0] >= 0 ? ( j != i ? memcpy(Q + j * QF, k, QF); j += 1; );
+    i += 1;
+  );
+  qn = j;
+);
+
+// ---------- instances ----------
+function inst_alloc() local(i, p, r)
+(
+  r = -1; i = 0;
+  loop(NI, p = INST + i * IS; (r < 0 && p[I_ON] == 0) ? (r = p); i += 1; );
+  r;
+);
+
+// cancel an instance's note-ons from time t, and pull its note-offs forward to t
+function release_notes(p, t) local(i, k)
+(
+  i = 0;
+  loop(qn,
+    k = Q + i * QF;
+    (k[4] == p[I_ID] && k[0] >= 0) ? (
+      (k[1] & 240) == 144 ? (
+        k[0] >= t ? (k[0] = -1);
+      ) : (
+        k[0] > t ? (k[0] = t);
+      );
+    );
+    i += 1;
+  );
+);
+
+function stop_inst(p, t) ( release_notes(p, t); p[I_ON] = 0; );
+
+function stop_at(p, t)
+(
+  p[I_ON] == 1 ? (p[I_ON] = 0) : (
+    p[I_ON] == 2 ? ( (p[I_STOPAT] < 0 || t < p[I_STOPAT]) ? (p[I_STOPAT] = t); );
+  );
+);
+
+function all_stop(t) local(i) ( i = 0; loop(NI, stop_at(INST + i * IS, t); i += 1; ); );
+
+function choke_send()
+(
+  slider6 > 0 ? (
+    gmem[100 + slider6] += 1;
+    gmem[200 + slider6] = myid;
+    chk_seen = gmem[100 + slider6];
+  );
+);
+
+function emit_note(p, k, t, rate) local(g, kk, r, pitch, vel, ch, dur)
+(
+  slider17 > 0 ? (
+    g = slider18 == 0 ? 0.5 : 0.25;
+    kk = k[0] / g; r = floor(kk + 0.5);
+    (abs(kk - r) < 0.1 && (r % 2) == 1) ? ( t += slider17 * 0.01 * g / 3 / rate; );
+  );
+  pitch = k[2] + p[I_SEMIS] + slider14;
+  (pitch >= 0 && pitch <= 127) ? (
+    vel = (k[3] * (1 - slider16 * 0.01) + p[I_VEL] * slider16 * 0.01) * slider15 * 0.01;
+    vel = max(1, min(127, floor(vel + 0.5)));
+    ch = slider20 > 0 ? slider20 - 1 : k[4];
+    dur = max(1, k[1] * slider19 * 0.01 / rate);
+    q_push(t, 144 + ch, pitch, vel, p[I_ID]);
+    q_push(t + dur, 128 + ch, pitch, 0, p[I_ID]);
+  );
+);
+
+function inst_render(p, so) local(c, n, base, len, rate, lim, pos, pend, segend, k, used, guard)
+(
+  c = p[I_CLIP]; n = CN[c]; base = NOTES + c * NMAX * NF; len = clip_len(c);
+  rate = max(1, tempo) / (60 * srate) * speedf;     // beats per sample
+  pos = p[I_POS];
+  lim = samplesblock - so;
+  p[I_STOPAT] >= 0 ? ( lim = min(lim, max(0, p[I_STOPAT] - (blk_t0 + so))); );
+  guard = 0;
+  while (lim > 0 && p[I_ON] == 2 && guard < 64) (
+    pend = pos + lim * rate;
+    segend = min(pend, len);
+    while (p[I_NI] < n && base[p[I_NI] * NF] < segend) (
+      k = base + p[I_NI] * NF;
+      k[0] >= pos - 0.000001 ? emit_note(p, k, blk_t0 + so + (k[0] - pos) / rate, rate);
+      p[I_NI] += 1;
+    );
+    pend >= len ? (
+      used = (len - pos) / rate; so += used; lim -= used;
+      p[I_LOOP] ? ( pos = 0; p[I_NI] = 0; ) : ( p[I_ON] = 0; lim = 0; );
+    ) : (
+      pos = pend; lim = 0;
+    );
+    guard += 1;
+  );
+  p[I_POS] = pos;
+  (p[I_ON] == 2 && p[I_STOPAT] >= 0 && p[I_STOPAT] < blk_t0 + samplesblock) ? stop_inst(p, p[I_STOPAT]);
+);
+
+function activate(p) local(so, i, a, hb, len)
+(
+  so = max(0, p[I_START] - blk_t0);
+  p[I_EXCL] ? (
+    i = 0;
+    loop(NI,
+      a = INST + i * IS;
+      (a != p && a[I_ON] > 0 && a[I_START] <= p[I_START]) ? stop_at(a, p[I_START]);
+      i += 1;
+    );
+  );
+  len = clip_len(p[I_CLIP]);
+  (slider7 == 1 && (play_state & 1)) ? (
+    hb = max(0, beat_position + so * tempo / (60 * srate));
+    p[I_POS] = wrapf(hb * speedf, len); p[I_LOCK] = 1;
+  ) : (
+    p[I_POS] = 0; p[I_LOCK] = 0;
+  );
+  p[I_NI] = find_ni(p[I_CLIP], p[I_POS]);
+  p[I_ON] = 2; p[I_SO] = so;
+  choke_send();
+);
+
+function launch_slot(slot, n, semis, v, ofs, gui) local(t, i, p, found)
+(
+  (slot >= 0 && slot < NC && CN[slot] > 0) ? (
+    t = blk_t0 + ofs + qdelay(ofs);
+    found = 0;
+    i = 0;
+    loop(NI,
+      p = INST + i * IS;
+      (p[I_ON] > 0 && p[I_NOTE] == n && p[I_GUI] == gui && (!gui || p[I_CLIP] == slot)) ? (
+        (gui || slider2 == 2) ? (
+          found = 1;   // toggle off
+          p[I_ON] == 1 ? (p[I_ON] = 0) : stop_at(p, t);
+        ) : (
+          stop_at(p, t);   // retrigger: the old one stops where the new one starts
+        );
+      );
+      i += 1;
+    );
+    !found ? (
+      p = inst_alloc();
+      p >= 0 ? (
+        memset(p, 0, IS);
+        p[I_ON] = 1; p[I_CLIP] = slot; p[I_NOTE] = n; p[I_SEMIS] = semis; p[I_VEL] = v;
+        p[I_ID] = nextid; nextid += 1;
+        p[I_START] = t; p[I_STOPAT] = -1; p[I_GUI] = gui;
+        p[I_LOOP] = slider8 == 1 && (gui || slider2 != 0);
+        p[I_EXCL] = slider1 == 0 && slider4 == 1;
+      );
+    );
+  );
+);
+
+function next_rr() local(i, s)
+(
+  s = -1; i = 0;
+  loop(NC, rr_idx = (rr_idx + 1) % NC; (s < 0 && CN[rr_idx] > 0) ? (s = rr_idx); i += 1; );
+  s;
+);
+
+function rand_loaded() local(i, cnt, pick, s)
+(
+  cnt = 0; i = 0;
+  loop(NC, CN[i] > 0 ? (cnt += 1); i += 1; );
+  s = -1;
+  cnt > 0 ? (
+    pick = floor(rand(cnt)); i = 0;
+    loop(NC, CN[i] > 0 ? ( pick == 0 ? (s = i); pick -= 1; ); i += 1; );
+  );
+  s;
+);
+
+function note_on_in(n, v, ofs)
+(
+  slider1 == 0 ? (
+    slider3 == 0 ? launch_slot(n - slider11, n, 0, v, ofs, 0) : (
+      slider3 == 1 ? launch_slot(next_rr(), n, 0, v, ofs, 0) : launch_slot(rand_loaded(), n, 0, v, ofs, 0);
+    );
+  ) : (
+    launch_slot(slider13 - 1, n, n - slider12, v, ofs, 0);
+  );
+);
+
+function note_off_in(n, ofs) local(i, p)
+(
+  slider2 == 1 ? (
+    i = 0;
+    loop(NI,
+      p = INST + i * IS;
+      (p[I_ON] > 0 && p[I_NOTE] == n && !p[I_GUI]) ? stop_at(p, blk_t0 + ofs);
+      i += 1;
+    );
+  );
+);
+
+// ---------- GUI helpers ----------
+function notename(n) local(k, o, s)
+(
+  k = n % 12; o = floor(n / 12) - 1;
+  s = k == 0 ? "C" : (k == 1 ? "C#" : (k == 2 ? "D" : (k == 3 ? "D#" : (k == 4 ? "E" : (k == 5 ? "F" :
+      (k == 6 ? "F#" : (k == 7 ? "G" : (k == 8 ? "G#" : (k == 9 ? "A" : (k == 10 ? "A#" : "B"))))))))));
+  sprintf(#nn, "%s%d", s, o);
+);
+
+function txt_center(s, cx, y) local(w, h)
+(
+  gfx_measurestr(s, w, h);
+  gfx_x = floor(cx - w / 2); gfx_y = y; gfx_drawstr(s);
+);
+
+function fit_str(s, maxw) local(w, h, n)
+(
+  strcpy(#fit, s);
+  gfx_measurestr(#fit, w, h); n = strlen(#fit);
+  while (w > maxw && n > 1) ( n -= 1; str_setlen(#fit, n); gfx_measurestr(#fit, w, h); );
+);
+
+CT = 12000; CTS = 16;
+// fields: 0 slider#, 1 type (0 knob, 1 menu), 2 min, 3 max, 4 default, 5 step, 6 decimals,
+//         7 unit, 8 label, 9 menu items, 10 kind (1 = note name), 11-14 x y w h, 15 label for 0
+
+function addc(sl, ty, mn, mx, df, st, dec, unit, lab, items, kind, zl) local(k)
+(
+  k = CT + nctl * CTS;
+  k[0] = sl; k[1] = ty; k[2] = mn; k[3] = mx; k[4] = df; k[5] = st; k[6] = dec;
+  k[7] = unit; k[8] = lab; k[9] = items; k[10] = kind; k[13] = 0; k[15] = zl;
+  nctl += 1;
+  nctl - 1;
+);
+
+function menu_item(items, idx) local(i, n, c, cur, st)
+(
+  n = strlen(items); i = 0; cur = 0; st = 0;
+  strcpy(#mi, "");
+  loop(n + 1,
+    c = i < n ? str_getchar(items, i) : 124;
+    c == 124 ? (
+      cur == idx ? strcpy_substr(#mi, items, st, i - st);
+      cur += 1; st = i + 1;
+    );
+    i += 1;
+  );
+);
+
+function menu_build(items, sel) local(i, n, c, cur)
+(
+  n = strlen(items); i = 0; cur = 0;
+  strcpy(#mb, sel == 0 ? "!" : "");
+  loop(n,
+    c = str_getchar(items, i);
+    c == 124 ? (
+      cur += 1; strcat(#mb, "|"); cur == sel ? strcat(#mb, "!");
+    ) : (
+      strcpy_substr(#ch1, items, i, 1); strcat(#mb, #ch1);
+    );
+    i += 1;
+  );
+);
+
+function fmt_val(id, v) local(k)
+(
+  k = CT + id * CTS;
+  k[10] == 1 ? ( notename(floor(v + 0.5)); strcpy(#vs, #nn); ) : (
+    (k[15] != 0 && abs(v) < 0.5) ? strcpy(#vs, k[15]) : (
+      k[6] == 0 ? sprintf(#vs, "%d%s", floor(v + 0.5), k[7]) : sprintf(#vs, "%.1f%s", v, k[7]);
+    );
+  );
+);
+
+function set_ctl(id, v) local(k)
+(
+  k = CT + id * CTS;
+  v = max(k[2], min(k[3], floor(v / k[5] + 0.5) * k[5]));
+  slider(k[0]) = v;
+  slider_automate(slider(k[0]));
+);
+
+function draw_cell(id, x, y, w, dim) local(k, v, cx, cy, r, a, bx, by, bw, ink)
+(
+  k = CT + id * CTS;
+  k[11] = x; k[12] = y; k[13] = w; k[14] = 56;
+  v = slider(k[0]);
+  ink = dim ? 0.62 : 0.08;
+  gfx_setfont(2);
+  gfx_set(ink, ink, ink, 1);
+  txt_center(k[8], x + w / 2, y + 1);
+  k[1] == 1 ? (
+    bx = x + 5; by = y + 19; bw = w - 10;
+    gfx_set(1, 1, 1, 1); gfx_rect(bx, by, bw, 20, 1);
+    gfx_set(ink, ink, ink, 1); gfx_rect(bx, by, bw, 20, 0);
+    menu_item(k[9], v);
+    gfx_x = bx + 5; gfx_y = by + 4; gfx_drawstr(#mi);
+    gfx_triangle(bx + bw - 12, by + 8, bx + bw - 5, by + 8, bx + bw - 8.5, by + 13);
+  ) : (
+    cx = x + w / 2; cy = y + 30; r = 11;
+    gfx_set(1, 1, 1, 1); gfx_circle(cx, cy, r, 1, 1);
+    gfx_set(ink, ink, ink, 1); gfx_circle(cx, cy, r, 0, 1);
+    a = (-0.75 + 1.5 * (v - k[2]) / (k[3] - k[2])) * $pi;
+    gfx_line(cx, cy, cx + sin(a) * r, cy - cos(a) * r, 1);
+    gfx_line(cx + sin(-0.75 * $pi) * (r + 2), cy - cos(-0.75 * $pi) * (r + 2),
+             cx + sin(-0.75 * $pi) * (r + 5), cy - cos(-0.75 * $pi) * (r + 5), 1);
+    gfx_line(cx + sin(0.75 * $pi) * (r + 2), cy - cos(0.75 * $pi) * (r + 2),
+             cx + sin(0.75 * $pi) * (r + 5), cy - cos(0.75 * $pi) * (r + 5), 1);
+    fmt_val(id, v);
+    txt_center(#vs, cx, y + 44);
+  );
+);
+
+function panel(x, y, w, h, title, dim, c0, c1, c2, c3, c4, c5, c6, c7) local(cw, ink)
+(
+  ink = dim ? 0.62 : 0.08;
+  gfx_set(1, 1, 1, 1); gfx_rect(x, y, w, h, 1);
+  gfx_set(ink, ink, ink, 1); gfx_rect(x, y, w, h, 0);
+  gfx_setfont(3); gfx_x = x + 8; gfx_y = y + 5; gfx_drawstr(title);
+  gfx_line(x + 8, y + 21, x + w - 8, y + 21);
+  cw = (w - 8) / 4;
+  c0 >= 0 ? draw_cell(c0, x + 4, y + 26, cw, dim);
+  c1 >= 0 ? draw_cell(c1, x + 4 + cw, y + 26, cw, dim);
+  c2 >= 0 ? draw_cell(c2, x + 4 + cw * 2, y + 26, cw, dim);
+  c3 >= 0 ? draw_cell(c3, x + 4 + cw * 3, y + 26, cw, dim);
+  c4 >= 0 ? draw_cell(c4, x + 4, y + 84, cw, dim);
+  c5 >= 0 ? draw_cell(c5, x + 4 + cw, y + 84, cw, dim);
+  c6 >= 0 ? draw_cell(c6, x + 4 + cw * 2, y + 84, cw, dim);
+  c7 >= 0 ? draw_cell(c7, x + 4 + cw * 3, y + 84, cw, dim);
+);
+
+function hit_ctl(mx, my) local(i, k, r)
+(
+  r = -1; i = 0;
+  loop(nctl,
+    k = CT + i * CTS;
+    (k[13] > 0 && mx >= k[11] && mx < k[11] + k[13] && my >= k[12] && my < k[12] + k[14]) ? (r = i);
+    i += 1;
+  );
+  r;
+);
+
+function hit_slot(mx, my) local(i, k, r)
+(
+  r = -1; i = 0;
+  loop(NC,
+    k = SLOTR + i * 4;
+    (k[2] > 0 && mx >= k[0] && mx < k[0] + k[2] && my >= k[1] && my < k[1] + k[3]) ? (r = i);
+    i += 1;
+  );
+  r;
+);
+
+function first_empty() local(i, r)
+(
+  r = -1; i = 0;
+  loop(NC, (r < 0 && CN[i] == 0) ? (r = i); i += 1; );
+  r < 0 ? 0 : r;
+);
+
+function draw_slot(s, x, y, w, h) local(k, i, a, pl, pd, prog, ink, tw, th, bars)
+(
+  k = SLOTR + s * 4; k[0] = x; k[1] = y; k[2] = w; k[3] = h;
+  pl = 0; pd = 0; prog = 0; i = 0;
+  loop(NI,
+    a = INST + i * IS;
+    (a[I_ON] > 0 && a[I_CLIP] == s) ? (
+      a[I_ON] == 2 ? ( pl = 1; prog = a[I_POS] / clip_len(s); ) : (pd = 1);
+    );
+    i += 1;
+  );
+  pl ? gfx_set(0.08, 0.08, 0.08, 1) : ( pd ? gfx_set(0.82, 0.82, 0.82, 1) : gfx_set(1, 1, 1, 1) );
+  gfx_rect(x, y, w, h, 1);
+  gfx_set(0.08, 0.08, 0.08, 1); gfx_rect(x, y, w, h, 0);
+  slider13 - 1 == s ? gfx_rect(x + 1, y + 1, w - 2, h - 2, 0);
+  ink = pl ? 1 : (CN[s] > 0 ? 0.08 : 0.6);
+  gfx_set(ink, ink, ink, 1);
+  gfx_setfont(3); gfx_x = x + 6; gfx_y = y + 5; sprintf(#tmp, "%d", s + 1); gfx_drawstr(#tmp);
+  gfx_setfont(2);
+  slider1 == 0 ? (
+    slider3 == 0 ? (
+      notename(slider11 + s); gfx_measurestr(#nn, tw, th);
+      gfx_x = x + w - tw - 6; gfx_y = y + 5; gfx_drawstr(#nn);
+    );
+  ) : (
+    slider13 - 1 == s ? ( gfx_measurestr("keys", tw, th); gfx_x = x + w - tw - 6; gfx_y = y + 5; gfx_drawstr("keys"); );
+  );
+  CN[s] > 0 ? (
+    fit_str(200 + s, w - 12); gfx_x = x + 6; gfx_y = y + 21; gfx_drawstr(#fit);
+    bars = clip_len(s) / bar_beats();
+    bars == floor(bars) ? sprintf(#tmp, "%d bar%s", bars, bars == 1 ? "" : "s") : sprintf(#tmp, "%.2f bars", bars);
+    gfx_x = x + 6; gfx_y = y + 36; gfx_drawstr(#tmp);
+  ) : (
+    gfx_x = x + 6; gfx_y = y + 21; gfx_drawstr("empty");
+  );
+  pl ? ( gfx_set(1, 1, 1, 1); gfx_rect(x + 3, y + h - 5, max(1, (w - 6) * prog), 2, 1); );
+);
+
+function draw_roll(c, x, y, w, h) local(n, base, len, i, k, pmin, pmax, rows, rh, bb, b, gx, a, px)
+(
+  gfx_set(1, 1, 1, 1); gfx_rect(x, y, w, h, 1);
+  n = CN[c]; base = NOTES + c * NMAX * NF;
+  n > 0 ? (
+    len = clip_len(c); bb = bar_beats();
+    pmin = 127; pmax = 0; i = 0;
+    loop(n, k = base + i * NF; pmin = min(pmin, k[2]); pmax = max(pmax, k[2]); i += 1; );
+    pmin = max(0, pmin - 2); pmax = min(127, pmax + 2);
+    rows = pmax - pmin + 1; rh = (h - 4) / rows;
+    // beat and bar lines
+    b = 0;
+    while (b < len) (
+      gx = x + b / len * w;
+      gfx_set(0, 0, 0, wrapf(b, bb) < 0.001 ? 0.28 : 0.08);
+      gfx_line(gx, y, gx, y + h);
+      b += 1;
+    );
+    // notes
+    i = 0;
+    loop(n,
+      k = base + i * NF;
+      k[0] < len ? (
+        gfx_set(0, 0, 0, 0.3 + 0.7 * k[3] / 127);
+        gfx_rect(x + k[0] / len * w, y + 2 + (pmax - k[2]) * rh, max(2, min(k[1], len - k[0]) / len * w), max(1, rh - 1), 1);
+      );
+      i += 1;
+    );
+    // playhead
+    px = -1; i = 0;
+    loop(NI, a = INST + i * IS; (px < 0 && a[I_ON] == 2 && a[I_CLIP] == c) ? (px = x + a[I_POS] / len * w); i += 1; );
+    px >= 0 ? ( gfx_set(0.85, 0.1, 0.1, 0.9); gfx_line(px, y, px, y + h); );
+    gfx_setfont(2); gfx_set(0.08, 0.08, 0.08, 1);
+    notename(pmin + 2); strcpy(#tmp, #nn); notename(pmax - 2);
+    sprintf(#hdr, "Clip %d:  %d notes  %s-%s", c + 1, n, #tmp, #nn);
+    gfx_x = x + 6; gfx_y = y + 4; gfx_drawstr(#hdr);
+  ) : (
+    gfx_setfont(1); gfx_set(0.45, 0.45, 0.45, 1);
+    txt_center("Drop .mid files onto the slots", x + w / 2, y + h / 2 - 7);
+  );
+  gfx_set(0.08, 0.08, 0.08, 1); gfx_rect(x, y, w, h, 0);
+);
+
+nctl = 0;
+c_mode  = addc(1, 1, 0, 1, 0, 1, 0, "", "Mode", "Launch|Transpose", 0, 0);
+c_trig  = addc(2, 1, 0, 2, 2, 1, 0, "", "Trigger", "Trigger|Gate|Toggle", 0, 0);
+c_sel   = addc(3, 1, 0, 2, 0, 1, 0, "", "Select", "Note|Round-robin|Random", 0, 0);
+c_excl  = addc(4, 1, 0, 1, 1, 1, 0, "", "Exclusive", "Off|On", 0, 0);
+c_quant = addc(5, 1, 0, 5, 5, 1, 0, "", "Quantize", "Off|1/16|1/8|1/4|1/2|1 bar", 0, 0);
+c_choke = addc(6, 0, 0, 16, 0, 1, 0, "", "Choke grp", "", 0, "Off");
+c_trans = addc(7, 1, 0, 1, 0, 1, 0, "", "Transport", "Free|Locked", 0, 0);
+c_loop  = addc(8, 1, 0, 1, 1, 1, 0, "", "Loop", "Off|On", 0, 0);
+c_speed = addc(9, 1, 0, 4, 2, 1, 0, "", "Speed", "1/4x|1/2x|1x|2x|4x", 0, 0);
+c_len   = addc(10, 0, 0, 64, 0, 1, 0, " bars", "Length", "", 0, "Auto");
+c_first = addc(11, 0, 0, 127, 36, 1, 0, "", "First note", "", 1, 0);
+c_root  = addc(12, 0, 0, 127, 60, 1, 0, "", "Root", "", 1, 0);
+c_clip  = addc(13, 0, 1, 16, 1, 1, 0, "", "Clip", "", 0, 0);
+c_tr    = addc(14, 0, -48, 48, 0, 1, 0, "st", "Transpose", "", 0, 0);
+c_vel   = addc(15, 0, 0, 200, 100, 1, 0, "%", "Velocity", "", 0, 0);
+c_vkey  = addc(16, 0, 0, 100, 0, 1, 0, "%", "Key vel", "", 0, 0);
+c_swing = addc(17, 0, 0, 100, 0, 1, 0, "%", "Swing", "", 0, 0);
+c_sgrid = addc(18, 1, 0, 1, 1, 1, 0, "", "Swing grid", "1/8|1/16", 0, 0);
+c_gate  = addc(19, 0, 5, 200, 100, 1, 0, "%", "Gate", "", 0, 0);
+c_ch    = addc(20, 0, 0, 16, 0, 1, 0, "", "Out ch", "", 0, "Clip");
+
+@block
+blk_t0 = abs_t; blk_end = abs_t + samplesblock;
+speedf = SPD[max(0, min(4, slider9))];
+
+// transport stopped: stop clips
+pl_now = play_state & 1;
+(prev_play && !pl_now) ? all_stop(blk_t0);
+prev_play = pl_now;
+
+// choke groups shared across SyncClips instances
+cg = slider6;
+cg != last_cg ? ( last_cg = cg; chk_seen = gmem[100 + cg]; );
+(cg > 0 && gmem[100 + cg] != chk_seen) ? (
+  chk_seen = gmem[100 + cg];
+  gmem[200 + cg] != myid ? all_stop(blk_t0);
+);
+
+// requests from the GUI
+kill_req > 0 ? (
+  bs = kill_req - 1; kill_req = 0; bi = 0;
+  loop(NI, bp = INST + bi * IS; (bp[I_ON] > 0 && bp[I_CLIP] == bs) ? stop_at(bp, blk_t0); bi += 1; );
+);
+gui_req > 0 ? (
+  bs = gui_req - 1; gui_req = 0;
+  launch_slot(bs, slider1 == 0 ? slider11 + bs : slider12, 0, 100, 0, 1);
+);
+
+// MIDI in: notes trigger, everything else passes through (in order, via the queue)
+while (midirecv(mo, m1, m2, m3)) (
+  ms = m1 & 240;
+  (ms == 144 && m3 > 0) ? note_on_in(m2, m3, mo) : (
+    (ms == 128 || ms == 144) ? note_off_in(m2, mo) : (
+      (ms == 176 && (m2 == 120 || m2 == 123)) ? all_stop(blk_t0 + mo) : q_push(blk_t0 + mo, m1, m2, m3, 0);
+    );
+  );
+);
+
+// locked clips: re-align after seeks and loop jumps
+pl_now ? (
+  bi = 0;
+  loop(NI,
+    bp = INST + bi * IS;
+    (bp[I_ON] == 2 && bp[I_LOCK]) ? (
+      blen = clip_len(bp[I_CLIP]);
+      bex = wrapf(max(0, beat_position) * speedf, blen);
+      bd = abs(bex - bp[I_POS]); bd = min(bd, blen - bd);
+      bd > 0.02 ? ( release_notes(bp, blk_t0); bp[I_POS] = bex; bp[I_NI] = find_ni(bp[I_CLIP], bex); );
+    );
+    bi += 1;
+  );
+);
+
+// start clips whose launch time falls in this block
+bi = 0;
+loop(NI, bp = INST + bi * IS; (bp[I_ON] == 1 && bp[I_START] < blk_end) ? activate(bp); bi += 1; );
+
+// play
+bi = 0;
+loop(NI, bp = INST + bi * IS; bp[I_ON] == 2 ? inst_render(bp, bp[I_SO]); bp[I_SO] = 0; bi += 1; );
+
+q_flush(blk_t0, blk_end);
+abs_t = blk_end;
+
+@serialize
+sver = 1;
+file_var(0, sver);
+sc = 0;
+loop(NC,
+  tc = CN[sc]; file_var(0, tc); tc = max(0, min(NMAX, tc)); CN[sc] = tc;
+  tl = CL[sc]; file_var(0, tl); CL[sc] = tl;
+  file_string(0, 200 + sc);
+  file_mem(0, NOTES + sc * NMAX * NF, tc * NF);
+  sc += 1;
+);
+
+@gfx 960 600
+gfx_clear = 15527148;
+gfx_setfont(1, "Arial", 14);
+gfx_setfont(2, "Arial", 12);
+gfx_setfont(3, "Arial", 12, 98);
+
+// ----- layout -----
+GAP = 8; PH = 144;
+X0 = 10; X1 = gfx_w - 10;
+SY = 32; SH = 54; SG = 6;
+SW = (gfx_w - 20 - 7 * SG) / 8;
+RY = SY + 2 * SH + SG + 10;
+PY = gfx_h - 20 - PH;
+RH = max(40, PY - 10 - RY);
+PW = floor((gfx_w - 20 - 2 * GAP) / 3);
+
+// ----- drop .mid files -----
+gfx_getdropfile(0, #df) ? (
+  gs = hit_slot(mouse_x, mouse_y);
+  gs < 0 ? (gs = first_empty());
+  gfirst = gs; gi = 0; gbad = 0;
+  while (gs < NC && gfx_getdropfile(gi, #df)) (
+    strcpy(#lpath, #df);
+    kill_req = gs + 1;
+    load_mid(gs) ? ( gs += 1; ) : ( gbad += 1; );
+    gi += 1;
+  );
+  gfx_getdropfile(-1);
+  gbad > 0 ? strcpy(#status, "Some files could not be read as MIDI") : strcpy(#status, "");
+  gfirst < NC ? ( slider13 = gfirst + 1; slider_automate(slider13); );
+);
+
+// ----- header -----
+gplaying = 0; gi = 0;
+loop(NI, gp = INST + gi * IS; gp[I_ON] == 2 ? (gplaying += 1); gi += 1; );
+gfx_setfont(1); gfx_set(0.08, 0.08, 0.08, 1); gfx_x = X0; gfx_y = 9;
+sprintf(#hdr, "SyncClips    host %.2f BPM    %d playing", tempo, gplaying);
+gfx_drawstr(#hdr);
+strlen(#status) > 0 ? ( gfx_set(0.75, 0.1, 0.1, 1); gfx_x = X1 - 300; gfx_y = 9; gfx_drawstr(#status); );
+
+// ----- slots -----
+gi = 0;
+loop(NC,
+  draw_slot(gi, X0 + (gi % 8) * (SW + SG), SY + floor(gi / 8) * (SH + SG), SW, SH);
+  gi += 1;
+);
+
+// ----- piano roll of the selected clip -----
+draw_roll(max(0, min(NC - 1, slider13 - 1)), X0, RY, X1 - X0, RH);
+
+// ----- panels -----
+panel(X0, PY, PW, PH, "PLAY", 0, c_mode, c_trig, c_sel, c_excl, c_quant, c_choke, -1, -1);
+panel(X0 + PW + GAP, PY, PW, PH, "SYNC / KEYS", 0, c_trans, c_loop, c_speed, c_len, c_first, c_root, c_clip, -1);
+panel(X0 + 2 * (PW + GAP), PY, PW, PH, "NOTES", 0, c_tr, c_vel, c_vkey, c_gate, c_swing, c_sgrid, c_ch, -1);
+
+// ----- footer -----
+gfx_setfont(2); gfx_set(0.4, 0.4, 0.4, 1); gfx_x = X0; gfx_y = gfx_h - 15;
+gfx_drawstr("Slots: drop .mid files, click = select + start/stop, right-click = clear.   Knobs: drag, Shift = fine, double-click = reset, wheel.");
+
+// ----- mouse -----
+gmb = mouse_cap & 1; grb = mouse_cap & 2; gsh = mouse_cap & 8;
+gpress = gmb && !gpmb;
+
+gpress ? (
+  gs = hit_slot(mouse_x, mouse_y);
+  gs >= 0 ? (
+    slider13 = gs + 1; slider_automate(slider13);
+    CN[gs] > 0 ? (gui_req = gs + 1);
+    gact = -1;
+  ) : (
+    gid = hit_ctl(mouse_x, mouse_y);
+    gid >= 0 ? (
+      gk = CT + gid * CTS;
+      gk[1] == 1 ? (
+        menu_build(gk[9], slider(gk[0]));
+        gfx_x = mouse_x; gfx_y = mouse_y;
+        gsel = gfx_showmenu(#mb);
+        gsel > 0 ? set_ctl(gid, gsel - 1);
+        gact = -1;
+      ) : (
+        gnow = time_precise();
+        (gid == glast && gnow - gltime < 0.35) ? (
+          set_ctl(gid, gk[4]); gact = -1; gltime = 0;
+        ) : (
+          gact = gid; gsy = mouse_y; gsv = slider(gk[0]); gltime = gnow;
+        );
+        glast = gid;
+      );
+    );
+  );
+);
+
+(grb && !gprb) ? (
+  gs = hit_slot(mouse_x, mouse_y);
+  (gs >= 0 && CN[gs] > 0) ? (
+    gfx_x = mouse_x; gfx_y = mouse_y;
+    gfx_showmenu("Clear slot") == 1 ? ( kill_req = gs + 1; CN[gs] = 0; strcpy(200 + gs, ""); );
+  );
+);
+
+(gmb && gact >= 0) ? (
+  gk = CT + gact * CTS;
+  set_ctl(gact, gsv + (gsy - mouse_y) / (gsh ? 1500 : 200) * (gk[3] - gk[2]));
+);
+
+mouse_wheel != 0 ? (
+  gid = hit_ctl(mouse_x, mouse_y);
+  gid >= 0 ? (
+    gk = CT + gid * CTS;
+    gk[1] == 0 ? (
+      ginc = (gk[5] >= 1 && gk[3] - gk[2] <= 128) ? gk[5] : (gk[3] - gk[2]) / 100;
+      set_ctl(gid, slider(gk[0]) + (mouse_wheel > 0 ? ginc : -ginc));
+    );
+  );
+  mouse_wheel = 0;
+);
+
+!gmb ? (gact = -1);
+gpmb = gmb; gprb = grb;
