@@ -1,6 +1,6 @@
 desc:OctoVerb - 8x independent stereo Schroeder/Moorer reverbs (16 in / 16 out)
 //tags: reverb multichannel freeverb schroeder moorer
-//author: PupDiogenes
+//author: Designed by PupDiogenes. Coded translated from natural language by Anthropic Haiku 5.5
 
 in_pin:R1 In L
 in_pin:R1 In R
