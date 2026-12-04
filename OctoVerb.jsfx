@@ -1,0 +1,272 @@
+desc:OctoVerb - 8x independent stereo Schroeder/Moorer reverbs (16 in / 16 out)
+//tags: reverb multichannel freeverb schroeder moorer
+//author: PupDiogenes
+
+in_pin:R1 In L
+in_pin:R1 In R
+in_pin:R2 In L
+in_pin:R2 In R
+in_pin:R3 In L
+in_pin:R3 In R
+in_pin:R4 In L
+in_pin:R4 In R
+in_pin:R5 In L
+in_pin:R5 In R
+in_pin:R6 In L
+in_pin:R6 In R
+in_pin:R7 In L
+in_pin:R7 In R
+in_pin:R8 In L
+in_pin:R8 In R
+out_pin:R1 Out L
+out_pin:R1 Out R
+out_pin:R2 Out L
+out_pin:R2 Out R
+out_pin:R3 Out L
+out_pin:R3 Out R
+out_pin:R4 Out L
+out_pin:R4 Out R
+out_pin:R5 Out L
+out_pin:R5 Out R
+out_pin:R6 Out L
+out_pin:R6 Out R
+out_pin:R7 Out L
+out_pin:R7 Out R
+out_pin:R8 Out L
+out_pin:R8 Out R
+
+slider1:20<0,250,1>R1 Pre-delay (ms)
+slider2:100<50,200,1>R1 Size (%)
+slider3:50<0,100,0.1>R1 Decay (%)
+slider4:50<0,100,0.1>R1 Damping (%)
+slider5:100<0,100,1>R1 Width (%)
+slider6:-12<-60,6,0.1>R1 Wet (dB, -60 = off)
+slider7:0<-60,6,0.1>R1 Dry (dB, -60 = mute)
+slider8:0<0,1,1{Off,On}>R1 Freeze
+slider9:20<0,250,1>R2 Pre-delay (ms)
+slider10:100<50,200,1>R2 Size (%)
+slider11:50<0,100,0.1>R2 Decay (%)
+slider12:50<0,100,0.1>R2 Damping (%)
+slider13:100<0,100,1>R2 Width (%)
+slider14:-12<-60,6,0.1>R2 Wet (dB, -60 = off)
+slider15:0<-60,6,0.1>R2 Dry (dB, -60 = mute)
+slider16:0<0,1,1{Off,On}>R2 Freeze
+slider17:20<0,250,1>R3 Pre-delay (ms)
+slider18:100<50,200,1>R3 Size (%)
+slider19:50<0,100,0.1>R3 Decay (%)
+slider20:50<0,100,0.1>R3 Damping (%)
+slider21:100<0,100,1>R3 Width (%)
+slider22:-12<-60,6,0.1>R3 Wet (dB, -60 = off)
+slider23:0<-60,6,0.1>R3 Dry (dB, -60 = mute)
+slider24:0<0,1,1{Off,On}>R3 Freeze
+slider25:20<0,250,1>R4 Pre-delay (ms)
+slider26:100<50,200,1>R4 Size (%)
+slider27:50<0,100,0.1>R4 Decay (%)
+slider28:50<0,100,0.1>R4 Damping (%)
+slider29:100<0,100,1>R4 Width (%)
+slider30:-12<-60,6,0.1>R4 Wet (dB, -60 = off)
+slider31:0<-60,6,0.1>R4 Dry (dB, -60 = mute)
+slider32:0<0,1,1{Off,On}>R4 Freeze
+slider33:20<0,250,1>R5 Pre-delay (ms)
+slider34:100<50,200,1>R5 Size (%)
+slider35:50<0,100,0.1>R5 Decay (%)
+slider36:50<0,100,0.1>R5 Damping (%)
+slider37:100<0,100,1>R5 Width (%)
+slider38:-12<-60,6,0.1>R5 Wet (dB, -60 = off)
+slider39:0<-60,6,0.1>R5 Dry (dB, -60 = mute)
+slider40:0<0,1,1{Off,On}>R5 Freeze
+slider41:20<0,250,1>R6 Pre-delay (ms)
+slider42:100<50,200,1>R6 Size (%)
+slider43:50<0,100,0.1>R6 Decay (%)
+slider44:50<0,100,0.1>R6 Damping (%)
+slider45:100<0,100,1>R6 Width (%)
+slider46:-12<-60,6,0.1>R6 Wet (dB, -60 = off)
+slider47:0<-60,6,0.1>R6 Dry (dB, -60 = mute)
+slider48:0<0,1,1{Off,On}>R6 Freeze
+slider49:20<0,250,1>R7 Pre-delay (ms)
+slider50:100<50,200,1>R7 Size (%)
+slider51:50<0,100,0.1>R7 Decay (%)
+slider52:50<0,100,0.1>R7 Damping (%)
+slider53:100<0,100,1>R7 Width (%)
+slider54:-12<-60,6,0.1>R7 Wet (dB, -60 = off)
+slider55:0<-60,6,0.1>R7 Dry (dB, -60 = mute)
+slider56:0<0,1,1{Off,On}>R7 Freeze
+slider57:20<0,250,1>R8 Pre-delay (ms)
+slider58:100<50,200,1>R8 Size (%)
+slider59:50<0,100,0.1>R8 Decay (%)
+slider60:50<0,100,0.1>R8 Damping (%)
+slider61:100<0,100,1>R8 Width (%)
+slider62:-12<-60,6,0.1>R8 Wet (dB, -60 = off)
+slider63:0<-60,6,0.1>R8 Dry (dB, -60 = mute)
+slider64:0<0,1,1{Off,On}>R8 Freeze
+
+options:maxmem=8388608
+
+@init
+// ---- Layout -------------------------------------------------------------
+NR = 8;            // reverbs
+NL = 24;           // lines per reverb: 2 ch x (8 combs + 4 allpasses)
+SPREAD = 23;       // R-channel offset in samples @44.1k (Freeverb)
+sc = srate / 44100;
+
+// Freeverb/Schroeder-Moorer tunings @44.1k: 8 LP-feedback combs, 4 allpasses
+TUNE = 0;
+TUNE[0]=1116; TUNE[1]=1188; TUNE[2]=1277; TUNE[3]=1356;
+TUNE[4]=1422; TUNE[5]=1491; TUNE[6]=1557; TUNE[7]=1617;
+TUNE[8]=556;  TUNE[9]=441;  TUNE[10]=341; TUNE[11]=225;
+
+LBASE = 16;              // per-line buffer address
+LLEN  = LBASE + 192;     // per-line length
+LPOS  = LLEN  + 192;     // per-line write index
+LST   = LPOS  + 192;     // per-line comb lowpass state
+RP    = LST   + 192;     // per-reverb params
+RF    = 16;              // fields per reverb:
+// 0 fb  1 damp1  2 damp2  3 wet1  4 wet2  5 dry  6 ingain  7 active
+// 8 pd length  9 pd write pos  10 pd buffer address
+
+maxlen = ceil((1617 + SPREAD) * 2 * sc) + 2;   // Size up to 200%
+pdmax  = ceil(0.25 * srate) + 2;               // pre-delay up to 250 ms
+
+bufstart = RP + NR * RF;
+ptr = bufstart;
+r = 0;
+loop(NR,
+  rp = RP + r * RF;
+  rp[7] = 0; rp[9] = 0; rp[10] = ptr;
+  ptr += pdmax;
+  r += 1;
+);
+li = 0;
+loop(NR * NL,
+  LBASE[li] = ptr; LLEN[li] = 1; LPOS[li] = 0; LST[li] = 0;
+  ptr += maxlen;
+  li += 1;
+);
+memset(bufstart, 0, ptr - bufstart);
+freembuf(ptr);
+
+// ---- Clear one reverb's tails -------------------------------------------
+function clear_rev(r) local(rp, li)
+(
+  rp = RP + r * RF;
+  memset(rp[10], 0, pdmax);
+  rp[9] = 0;
+  memset(LBASE[r * NL], 0, NL * maxlen);
+  li = r * NL;
+  loop(NL, LST[li] = 0; LPOS[li] = 0; li += 1;);
+);
+
+// ---- Slider -> coefficients ---------------------------------------------
+function update() local(r, rp, s, sz, dec, damp, wid, wet, wetl, dry, frz, act, c, k, li, L)
+(
+  r = 0;
+  loop(NR,
+    rp = RP + r * RF;
+    s = 1 + r * 8;
+    sz   = slider(s + 1) / 100;
+    dec  = slider(s + 2) / 100;
+    damp = slider(s + 3) / 100;
+    wid  = slider(s + 4) / 100;
+    wet  = slider(s + 5);
+    dry  = slider(s + 6);
+    frz  = slider(s + 7);
+
+    frz > 0.5 ? (
+      rp[0] = 1; rp[1] = 0; rp[2] = 1; rp[6] = 0;          // infinite hold, no new input
+    ) : (
+      rp[0] = 0.7 + 0.28 * dec;                            // comb feedback
+      rp[1] = damp * 0.4; rp[2] = 1 - rp[1];               // Moorer LP in the loop
+      rp[6] = 0.015;                                       // input gain
+    );
+
+    wetl = 0;
+    wet > -60 ? wetl = 10 ^ (wet / 20);
+    rp[3] = wetl * (wid / 2 + 0.5);
+    rp[4] = wetl * ((1 - wid) / 2);
+    rp[5] = 0;
+    dry > -60 ? rp[5] = 10 ^ (dry / 20);
+
+    act = wetl > 0;
+    act && !rp[7] ? clear_rev(r);                          // no stale tail on re-enable
+    rp[7] = act;
+
+    rp[8] = min(max(floor(slider(s) * 0.001 * srate), 0), pdmax - 1);
+
+    c = 0;
+    loop(2,
+      k = 0;
+      loop(12,
+        li = r * NL + c * 12 + k;
+        L = floor((TUNE[k] + c * SPREAD) * sc * sz);
+        L < 1 ? L = 1;
+        LLEN[li] = L;
+        LPOS[li] >= L ? LPOS[li] = 0;
+        k += 1;
+      );
+      c += 1;
+    );
+    r += 1;
+  );
+);
+
+update();
+
+@slider
+update();
+
+@sample
+r = 0;
+loop(NR,
+  rp = RP + r * RF;
+  inL = spl(2 * r);
+  inR = spl(2 * r + 1);
+
+  rp[7] ? (
+    // mono input -> pre-delay
+    pb = rp[10]; pp = rp[9];
+    pb[pp] = (inL + inR) * rp[6];
+    rd = pp - rp[8]; rd < 0 ? rd += pdmax;
+    x = pb[rd];
+    pp += 1; pp >= pdmax ? pp = 0;
+    rp[9] = pp;
+
+    fb = rp[0]; d1 = rp[1]; d2 = rp[2];
+
+    // two channels: 8 parallel LP-feedback combs, then 4 series allpasses
+    c = 0;
+    loop(2,
+      li = r * NL + c * 12;
+      o = 0;
+      loop(8,
+        b = LBASE[li]; p = LPOS[li];
+        y = b[p];
+        st = y * d2 + LST[li] * d1;
+        abs(st) < 0.000000000001 ? st = 0;   // denormal guard
+        LST[li] = st;
+        b[p] = x + st * fb;
+        p += 1; p >= LLEN[li] ? p = 0;
+        LPOS[li] = p;
+        o += y;
+        li += 1;
+      );
+      loop(4,
+        b = LBASE[li]; p = LPOS[li];
+        y = b[p];
+        b[p] = o + y * 0.5;
+        o = y - o;
+        p += 1; p >= LLEN[li] ? p = 0;
+        LPOS[li] = p;
+        li += 1;
+      );
+      c == 0 ? (oL = o) : (oR = o);
+      c += 1;
+    );
+
+    spl(2 * r)     = oL * rp[3] + oR * rp[4] + inL * rp[5];
+    spl(2 * r + 1) = oR * rp[3] + oL * rp[4] + inR * rp[5];
+  ) : (
+    spl(2 * r)     = inL * rp[5];
+    spl(2 * r + 1) = inR * rp[5];
+  );
+  r += 1;
+);
